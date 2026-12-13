@@ -11,16 +11,16 @@ import pytest
 from ru.hse.client.Client import Client
 
 
-def _wait_port(process, timeout_s=15):
+def _wait_for_server(process, log: Path, timeout_s=15):
+    # ApiServer открывает порт до регистрации маршрутов и пишет эту строку после.
+    ready = b"Server is running on http://localhost:7000"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Java exited with code {process.returncode}")
-        try:
-            with socket.create_connection(("127.0.0.1", 7000), timeout=0.3):
-                return
-        except OSError:
-            time.sleep(0.1)
+        if ready in log.read_bytes():
+            return
+        time.sleep(0.1)
     raise RuntimeError("Server startup timed out")
 
 
@@ -50,17 +50,22 @@ class TestServerClientSystem:
         jar = Path(__file__).resolve().parents[4] / "server" / "HomeTask04Java.jar"
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 7000))
-        process = Popen(
-            [java, "-jar", str(jar)],
-            cwd=tmp_path_factory.mktemp("db"),
-            stdin=PIPE,
-            text=True,
-        )
+        db = tmp_path_factory.mktemp("db")
+        log = db / "server.log"
+        with log.open("wb") as output:
+            process = Popen(
+                [java, "-jar", str(jar)],
+                cwd=db,
+                stdin=PIPE,
+                stdout=output,
+                text=True,
+            )
         try:
-            _wait_port(process)
+            _wait_for_server(process, log)
             yield
         finally:
             _stop(process)
+            print(log.read_text(encoding="utf-8", errors="replace"))
 
     def setup_method(self):
         self.client = Client(os.getenv("SERVER_URL", "http://127.0.0.1:7000"), None)
