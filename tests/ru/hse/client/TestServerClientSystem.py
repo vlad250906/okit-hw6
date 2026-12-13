@@ -1,99 +1,91 @@
 import os
-import time
+import shutil
 import socket
-import pytest
-from subprocess import Popen, PIPE
+import time
 from pathlib import Path
-from random import randint
+from subprocess import PIPE, Popen, TimeoutExpired
+from uuid import uuid4
+
+import pytest
 
 from ru.hse.client.Client import Client
 
 
-def _wait_port(host: str, port: int, timeout_s: float = 10.0) -> None:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+def _wait_port(process, timeout_s=15):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"Java exited with code {process.returncode}")
         try:
-            with socket.create_connection((host, port), timeout=0.3):
+            with socket.create_connection(("127.0.0.1", 7000), timeout=0.3):
                 return
         except OSError:
             time.sleep(0.1)
-    raise RuntimeError(f"Server did not start on {host}:{port} within {timeout_s}s")
+    raise RuntimeError("Server startup timed out")
+
+
+def _stop(process):
+    if process.poll() is not None:
+        return
+    try:
+        process.communicate("stop\n", timeout=5)
+    except TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 class TestServerClientSystem:
     @pytest.fixture(scope="module", autouse=True)
-    def server_for_tests(self):
-        server_url = os.getenv("SERVER_URL")
-        if server_url:
-            yield "external-server"
+    def server_for_tests(self, tmp_path_factory):
+        if os.getenv("SERVER_URL"):
+            yield
             return
-
-        project_root = Path(__file__).resolve().parents[4]
-        server_dir = project_root / "server"
-        jar_path = server_dir / "HomeTask04Java.jar"
-
+        java = shutil.which("java")
+        if not java:
+            pytest.fail("JDK 17+ required")
+        jar = Path(__file__).resolve().parents[4] / "server" / "HomeTask04Java.jar"
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 7000))
         process = Popen(
-            ["java", "-jar", jar_path.name],
-            cwd=str(server_dir),
+            [java, "-jar", str(jar)],
+            cwd=tmp_path_factory.mktemp("db"),
             stdin=PIPE,
-            stdout=PIPE,
-            stderr=PIPE,
             text=True,
         )
-
-
-        _wait_port("127.0.0.1", 7000, timeout_s=12)
-
-        yield "local-server"
-
         try:
-            if process.stdin:
-                process.stdin.write("stop\n")
-                process.stdin.flush()
-        except Exception:
-            pass
-
-        try:
-            process.wait(timeout=5)
-        except Exception:
-            try:
-                process.terminate()
-                process.wait(timeout=3)
-            except Exception:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
+            _wait_port(process)
+            yield
+        finally:
+            _stop(process)
 
     def setup_method(self):
-        self.client = Client(os.getenv("SERVER_URL", "http://localhost:7000"), None)
+        self.client = Client(os.getenv("SERVER_URL", "http://127.0.0.1:7000"), None)
 
     def test_client_register_success(self):
-        #arrange
-        rand_value = randint(0, 2000)
-        login = f"loginRegisterCorrect_{rand_value}"
-
-        #act
+        login = f"loginRegisterCorrect_{uuid4().hex[:12]}"
         account = self.client.register(login, "somePassword")
-
-        #assert
         assert account is not None
-        assert account.active_session
-
-        self.client.logout(account)
+        assert type(account.active_session) is int
+        assert self.client.logout(account)
 
     def test_client_login_success(self):
-        #arrange
-        rand_value = randint(0, 2000)
-        login = f"loginCorrectForRelogin_{rand_value}"
+        login = f"loginCorrectForRelogin_{uuid4().hex[:12]}"
         account = self.client.register(login, "somePassword")
-        self.client.logout(account)
-
-        #act
+        assert self.client.logout(account)
         account = self.client.login(login, "somePassword")
-
-        #assert
         assert account is not None
-        assert account.active_session
+        assert type(account.active_session) is int
+        assert self.client.logout(account)
 
-        self.client.logout(account)
+    def test_balance_after_deposit_and_withdraw(self):
+        account = self.client.register(f"balance_{uuid4().hex[:12]}", "somePassword")
+        assert account is not None
+        initial = self.client.get_balance(account)
+        assert self.client.deposit(account, 25.5) == initial + 25.5
+        assert self.client.withdraw(account, 5.25) == initial + 20.25
+        assert self.client.get_balance(account) == initial + 20.25
+        assert self.client.logout(account)
